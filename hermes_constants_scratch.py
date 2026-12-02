@@ -430,9 +430,37 @@ def prune_idle_entries(
                 handler.close()
 
 
+def _enclosing_work_tree(root: Path) -> Path | None:
+    """The repository *root* lives inside, when it is a symlink into one; else None.
+
+    Resolved, because the harmful case is a link and the harmless case is a directory the
+    profile owns. Six levels is enough for `<repo>/scratch`, `<repo>/scratch/tmp` and a
+    profile that keeps its scratch beside its own work; deeper than that is not a layout
+    anybody maintains.
+    """
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return None
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
 def _prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], audit: logging.Logger,
 ) -> int:
+    checkout = _enclosing_work_tree(root)
+    if checkout is not None:
+        # A symlinked scratch is supported (another disk is a legitimate home for it), but a
+        # *repository* is not: its files belong to a project, and the project keeps runtime state
+        # there on purpose. On 2 December 2026 `~/.hermes/cache/scratch` pointed into a git
+        # checkout and this pass removed that checkout's operator stop sentinels, lane state,
+        # held lock files and three publication candidates. Refuse, and say where it points.
+        audit.warning("scratch prune: %s resolves inside the git work tree %s; not pruning through "
+                      "it — the repository's files are not this profile's storage", root, checkout)
+        return 0
     cutoff = time.time() - max_idle_hours * 3600
     # Entries already known to hold files this user cannot read or delete are skipped before
     # any walk, until that is fixed (hermes_constants_scratch_stuck).

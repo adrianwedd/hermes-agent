@@ -2,10 +2,40 @@
 watch_match, watch_disabled, watch_overflow_*, async_delegation) into the
 ``[IMPORTANT: ...]`` / ``[ASYNC DELEGATION ...]`` text the CLI drain loop, gateway and
 TUI inject into the agent conversation."""
+from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from contextlib import suppress
+
+# A command line whose last statement is an echo of the previous status (`; echo "exit=$?"`)
+# always exits 0, so the shell's own status says nothing about the work it ran. The background
+# runner reports the shell's status, which is correct POSIX and useless here: on 2 December 2026
+# five publications "completed normally (exit code 0)" while every one of them had failed.
+_STATUS_ECHO = re.compile(r"(?:^|[;&|]\s*|\bthen\s+|\bdo\s+)echo\s+[\"']?[a-z_.]*=?\$\?",
+                          re.IGNORECASE)
+_STATUS_MARKER = re.compile(r"^\s*(?:exit|rc|status)\s*=\s*(-?\d+)\s*$", re.MULTILINE)
+
+
+def unmask_status(command: str, exit_code, output: str) -> tuple[object, str | None]:
+    """The status the command actually reported, and a note when the shell masked it.
+
+    Returns ``(exit_code, None)`` for an ordinary command. When the command line ends in a
+    status echo, the shell always exits 0, so the echoed number is the evidence: it is
+    returned with a note explaining the substitution. A masked command with no readable
+    marker keeps the shell's code and says the status is unknown rather than clean.
+    """
+    if not isinstance(command, str) or not _STATUS_ECHO.search(command):
+        return exit_code, None
+    tail = (output or "").strip().splitlines()[-3:] if isinstance(output, str) else []
+    for line in reversed(tail):
+        match = _STATUS_MARKER.match(line)
+        if match:
+            return (int(match.group(1)), "the command line ends with a status echo, which always "
+                                         "exits 0; this is the status it echoed")
+    return (exit_code, "the command line ends with a status echo, which always exits 0, so the "
+                       "shell's own code cannot say whether the work succeeded")
 
 from tools import delegate_tool_config
 
@@ -512,7 +542,7 @@ class TimelineNotification(str):
         return (str(self), self.display_text, self.display_kind, self.notification_category), {}
 
     @classmethod
-    def for_delegation(cls, text: str, event: dict) -> "TimelineNotification":
+    def for_delegation(cls, text: str, event: dict) -> TimelineNotification:
         from agent.notification_presentation import diagnostic_process_event
         return cls(text, async_delegation_display_text(event), "async_delegation_complete",
                    "diagnostic" if diagnostic_process_event(event) else "result")
@@ -574,6 +604,7 @@ def format_process_notification(evt: dict) -> str | None:
             + (f"\n({_sup} earlier matches were suppressed by rate limit)" if _sup else "") + "]")
     _exit = evt.get("exit_code", "?")
     _out = evt.get("output", "")
+    _exit, _masked_note = unmask_status(_cmd, _exit, _out)
     _signal = ", SIGTERM" if _exit in {-15, 143, "-15", "143"} else ""
     # A subagent-owned process's full output belongs in the child's transcript, not as
     # a raw wall in the parent — trim hard but keep enough tail to recognise failures.
@@ -586,6 +617,7 @@ def format_process_notification(evt: dict) -> str | None:
         # Say so where the output is the payload (a teammate's reply): a silent tail reads as whole.
         _out = (f"...(first {evt['output_cut']} characters cut — process(action=\"log\", "
                 f"session_id=\"{_sid}\") has the full output)\n{_out}")
+    _note = f"\nNote: {_masked_note}." if _masked_note else ""
     return (
         f"[IMPORTANT: Background process {_sid} {_completion_status(evt)} (exit code {_exit}{_signal}).\n"
-        f"{attribution}Command: {_cmd}\nOutput:\n{_out}]")
+        f"{attribution}Command: {_cmd}{_note}\nOutput:\n{_out}]")
